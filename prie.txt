@@ -1,0 +1,298 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- State
+local enabled = false
+local resetRemote = nil
+local RESET_GUID = "f888ee6e-c86d-46e1-93d7-0639d6635d42"
+local medusaDebounce = false
+local conns = {}
+
+-- ====================== REMOTE FINDER ======================
+pcall(function()
+    local orig
+    orig = hookfunction(Instance.new("RemoteEvent").FireServer, newcclosure(function(self, ...)
+        if not resetRemote and self.Name:sub(1, 3) == "RE/" then
+            resetRemote = self
+        end
+        return orig(self, ...)
+    end))
+end)
+
+task.spawn(function()
+    task.wait(1.5)
+    if not resetRemote then
+        for _, d in pairs(game:GetDescendants()) do
+            if d:IsA("RemoteEvent") and d.Name:sub(1, 3) == "RE/" then
+                resetRemote = d
+                break
+            end
+        end
+    end
+end)
+
+-- ====================== INSTA RESET ======================
+local function doInstaReset()
+    if not resetRemote then return end
+    local char = player.Character
+    if not char then
+        pcall(function() resetRemote:FireServer(RESET_GUID, player, "balloon") end)
+        return
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then
+        pcall(function() resetRemote:FireServer(RESET_GUID, player, "balloon") end)
+        return
+    end
+
+    local resetDetected = false
+    local c = {}
+    table.insert(c, hum.Died:Connect(function() resetDetected = true end))
+    table.insert(c, char.AncestryChanged:Connect(function(_, p) if not p then resetDetected = true end end))
+    table.insert(c, hum:GetPropertyChangedSignal("Health"):Connect(function() if hum.Health <= 0 then resetDetected = true end end))
+
+    task.spawn(function()
+        for i = 1, 60 do
+            if resetDetected then break end
+            pcall(function() resetRemote:FireServer(RESET_GUID, player, "balloon") end)
+            task.wait()
+        end
+        for _, v in pairs(c) do v:Disconnect() end
+    end)
+end
+
+-- ====================== ANTI RAGDOLL ======================
+local function cleanRagdoll(char)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if hum then
+        local s = hum:GetState()
+        if s == Enum.HumanoidStateType.Physics or s == Enum.HumanoidStateType.Ragdoll or s == Enum.HumanoidStateType.FallingDown then
+            if hum.Health > 0 then hum:ChangeState(Enum.HumanoidStateType.Running) end
+        end
+        workspace.CurrentCamera.CameraSubject = hum
+    end
+    if root then
+        root.Anchored = false
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BallSocketConstraint") or (d:IsA("Attachment") and d.Name:find("RagdollAttachment")) then
+            d:Destroy()
+        elseif d:IsA("Motor6D") and d.Enabled == false then
+            d.Enabled = true
+        end
+    end
+end
+
+-- ====================== DETECTION & LOOPS ======================
+local function startLoops(char)
+    -- Anti-ragdoll heartbeat
+    local antiConn = RunService.Heartbeat:Connect(function()
+        if not enabled then return end
+        if not player.Character then return end
+        local c = player.Character
+        local hum = c:FindFirstChildOfClass("Humanoid")
+        local root = c:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) then return end
+
+        local s = hum:GetState()
+        local ragdolled = (s == Enum.HumanoidStateType.Physics or s == Enum.HumanoidStateType.Ragdoll or s == Enum.HumanoidStateType.FallingDown)
+        local endTime = player:GetAttribute("RagdollEndTime")
+        if endTime and (endTime - workspace:GetServerTimeNow()) > 0 then ragdolled = true end
+
+        if ragdolled then
+            pcall(function() player:SetAttribute("RagdollEndTime", workspace:GetServerTimeNow()) end)
+            cleanRagdoll(c)
+        end
+    end)
+    table.insert(conns, antiConn)
+
+    -- INSTANT Medusa detection via Heartbeat (zero delay)
+    local medusaConn = RunService.Heartbeat:Connect(function()
+        if not enabled or medusaDebounce then return end
+        if not player.Character then return end
+        for _, part in ipairs(player.Character:GetDescendants()) do
+            if part:IsA("BasePart") and part.Anchored and part.Transparency == 1 then
+                medusaDebounce = true
+                doInstaReset()
+                task.delay(0.4, function() medusaDebounce = false end)
+                break
+            end
+        end
+    end)
+    table.insert(conns, medusaConn)
+
+    -- Property-changed backup for parts added after spawn
+    local descConn = char.DescendantAdded:Connect(function(part)
+        if not enabled then return end
+        if part:IsA("BasePart") then
+            table.insert(conns, part:GetPropertyChangedSignal("Anchored"):Connect(function()
+                if not enabled or medusaDebounce then return end
+                if part.Anchored and part.Transparency == 1 then
+                    medusaDebounce = true
+                    doInstaReset()
+                    task.delay(0.4, function() medusaDebounce = false end)
+                end
+            end))
+        end
+    end)
+    table.insert(conns, descConn)
+end
+
+local function stopAll()
+    for _, c in pairs(conns) do
+        pcall(function() c:Disconnect() end)
+    end
+    conns = {}
+    medusaDebounce = false
+end
+
+local function setupChar(char)
+    stopAll()
+    if not enabled then return end
+    task.wait(0.1)
+    startLoops(char)
+end
+
+-- ====================== UI ======================
+-- ====================== NEW UI ======================
+-- ====================== SMALL DRAGGABLE UI ======================
+for _, name in ipairs({"PrimeHubAntiRagMedusa"}) do
+    local old = playerGui:FindFirstChild(name)
+    if old then old:Destroy() end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "PrimeHubAntiRagMedusa"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.Parent = playerGui
+
+local main = Instance.new("Frame", gui)
+main.Size = UDim2.new(0, 210, 0, 82)
+main.Position = UDim2.new(0, 25, 0, 230)
+main.BackgroundColor3 = Color3.fromRGB(8, 8, 14)
+main.BorderSizePixel = 0
+main.Active = true
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+local stroke = Instance.new("UIStroke", main)
+stroke.Color = Color3.fromRGB(255, 55, 145)
+stroke.Thickness = 1.4
+
+local title = Instance.new("TextLabel", main)
+title.Size = UDim2.new(1, -12, 0, 24)
+title.Position = UDim2.new(0, 8, 0, 5)
+title.BackgroundTransparency = 1
+title.Text = "PrimeHubAntiRagMedusa"
+title.Font = Enum.Font.GothamBlack
+title.TextSize = 12
+title.TextColor3 = Color3.fromRGB(255, 90, 180)
+title.TextXAlignment = Enum.TextXAlignment.Left
+
+local sub = Instance.new("TextLabel", main)
+sub.Size = UDim2.new(1, -80, 0, 18)
+sub.Position = UDim2.new(0, 8, 0, 30)
+sub.BackgroundTransparency = 1
+sub.Text = "Rag + Medusa Guard"
+sub.Font = Enum.Font.GothamBold
+sub.TextSize = 10
+sub.TextColor3 = Color3.fromRGB(150, 160, 255)
+sub.TextXAlignment = Enum.TextXAlignment.Left
+
+local status = Instance.new("TextLabel", main)
+status.Size = UDim2.new(0, 60, 0, 18)
+status.Position = UDim2.new(0, 8, 0, 55)
+status.BackgroundColor3 = Color3.fromRGB(25, 18, 35)
+status.Text = "OFF"
+status.Font = Enum.Font.GothamBlack
+status.TextSize = 10
+status.TextColor3 = Color3.fromRGB(255, 80, 80)
+status.BorderSizePixel = 0
+Instance.new("UICorner", status).CornerRadius = UDim.new(0, 7)
+
+local toggleBg = Instance.new("Frame", main)
+toggleBg.Size = UDim2.new(0, 46, 0, 24)
+toggleBg.Position = UDim2.new(1, -58, 0, 49)
+toggleBg.BackgroundColor3 = Color3.fromRGB(45, 35, 55)
+toggleBg.BorderSizePixel = 0
+Instance.new("UICorner", toggleBg).CornerRadius = UDim.new(1, 0)
+
+local knob = Instance.new("Frame", toggleBg)
+knob.Size = UDim2.new(0, 18, 0, 18)
+knob.Position = UDim2.new(0, 3, 0.5, -9)
+knob.BackgroundColor3 = Color3.fromRGB(180, 180, 200)
+knob.BorderSizePixel = 0
+Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+local btn = Instance.new("TextButton", main)
+btn.Size = UDim2.new(1, 0, 1, 0)
+btn.BackgroundTransparency = 1
+btn.Text = ""
+btn.ZIndex = 10
+
+local function setToggle(state)
+    enabled = state
+    status.Text = enabled and "ON" or "OFF"
+    status.TextColor3 = enabled and Color3.fromRGB(80, 255, 150) or Color3.fromRGB(255, 80, 80)
+
+    TweenService:Create(toggleBg, TweenInfo.new(0.18), {
+        BackgroundColor3 = enabled and Color3.fromRGB(255, 55, 145) or Color3.fromRGB(45, 35, 55)
+    }):Play()
+
+    TweenService:Create(knob, TweenInfo.new(0.18, Enum.EasingStyle.Back), {
+        Position = enabled and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9),
+        BackgroundColor3 = enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(180, 180, 200)
+    }):Play()
+
+    if enabled then
+        if player.Character then setupChar(player.Character) end
+    else
+        stopAll()
+    end
+end
+
+btn.MouseButton1Click:Connect(function()
+    setToggle(not enabled)
+end)
+
+-- DRAGGABLE
+local dragging = false
+local dragStart
+local startPos
+
+main.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = inp.Position
+        startPos = main.Position
+
+        inp.Changed:Connect(function()
+            if inp.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(inp)
+    if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+        local delta = inp.Position - dragStart
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+-- ====================== INIT ======================
+if player.Character then setupChar(player.Character) end
+player.CharacterAdded:Connect(function(char)
+    task.wait(0.2)
+    if enabled then setupChar(char) end
+end)
+
+print("[PrimeHubAntiMedusarag] Loaded. Toggle ON to activate both systems.")
